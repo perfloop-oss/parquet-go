@@ -104,7 +104,10 @@ func MergeRowGroups(rowGroups []RowGroup, options ...RowGroupOption) (RowGroup, 
 	}
 
 	rowGroupSegments := make([]RowGroup, 0)
-	for segment := range overlappingRowGroups(mergedRowGroups, schema, mergedSortingColumns, mergedCompare) {
+	for segment, err := range overlappingRowGroups(mergedRowGroups, schema, mergedSortingColumns, mergedCompare) {
+		if err != nil {
+			return nil, err
+		}
 		if len(segment) == 1 {
 			rowGroupSegments = append(rowGroupSegments, segment[0].rowGroup)
 			continue
@@ -183,8 +186,8 @@ type rowGroupRange struct {
 // Returns groups of row groups where each group either:
 // 1. Contains a single non-overlapping row group (can be concatenated)
 // 2. Contains multiple overlapping row groups (need to be merged)
-func overlappingRowGroups(rowGroups []RowGroup, schema *Schema, sorting []SortingColumn, compare func(Row, Row) int) iter.Seq[[]rowGroupRange] {
-	return func(yield func([]rowGroupRange) bool) {
+func overlappingRowGroups(rowGroups []RowGroup, schema *Schema, sorting []SortingColumn, compare func(Row, Row) int) iter.Seq2[[]rowGroupRange, error] {
+	return func(yield func([]rowGroupRange, error) bool) {
 		rowGroupRanges := make([]rowGroupRange, 0, len(rowGroups))
 		for _, rg := range rowGroups {
 			if rg.NumRows() == 0 {
@@ -192,13 +195,19 @@ func overlappingRowGroups(rowGroups []RowGroup, schema *Schema, sorting []Sortin
 			}
 			minRow, maxRow, err := rowGroupRangeOfSortedColumns(rg, schema, sorting)
 			if err != nil {
-				// Bounds unavailable: yield all row groups as a single segment
-				// with nil bounds, which the caller merges without refinement.
-				all := make([]rowGroupRange, len(rowGroups))
-				for i, rg := range rowGroups {
-					all[i] = rowGroupRange{rowGroup: rg}
+				if e, ok := err.(mergeProbeCloseError); ok {
+					yield(nil, e.error)
+					return
 				}
-				yield(all)
+				// Keep skipping empty groups even when bounds are unavailable.
+				// Their chunks may not have usable page indexes.
+				all := rowGroupRanges[:0]
+				for _, rg := range rowGroups {
+					if rg.NumRows() != 0 {
+						all = append(all, rowGroupRange{rowGroup: rg})
+					}
+				}
+				yield(all, nil)
 				return
 			}
 			rowGroupRanges = append(rowGroupRanges, rowGroupRange{
@@ -211,7 +220,7 @@ func overlappingRowGroups(rowGroups []RowGroup, schema *Schema, sorting []Sortin
 			return
 		}
 		if len(rowGroupRanges) == 1 {
-			yield(rowGroupRanges[:1])
+			yield(rowGroupRanges[:1], nil)
 			return
 		}
 
@@ -232,7 +241,7 @@ func overlappingRowGroups(rowGroups []RowGroup, schema *Schema, sorting []Sortin
 				}
 			} else {
 				// Non-overlapping - yield current segment
-				if !yield(rowGroupRanges[segmentStart : i+1]) {
+				if !yield(rowGroupRanges[segmentStart:i+1], nil) {
 					return
 				}
 				segmentStart = i + 1
@@ -240,9 +249,12 @@ func overlappingRowGroups(rowGroups []RowGroup, schema *Schema, sorting []Sortin
 			}
 		}
 
-		yield(rowGroupRanges[segmentStart:])
+		yield(rowGroupRanges[segmentStart:], nil)
 	}
 }
+
+// Unlike unavailable bounds, failure to close a probe must abort planning.
+type mergeProbeCloseError struct{ error }
 
 func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []SortingColumn) (minRow, maxRow Row, err error) {
 	var conv *conversion
@@ -407,7 +419,11 @@ func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []Sorting
 
 	if opaque {
 		rows := rg.Rows()
-		defer rows.Close()
+		defer func() {
+			if closeErr := rows.Close(); closeErr != nil {
+				err = mergeProbeCloseError{closeErr}
+			}
+		}()
 		var buf [1]Row
 		if n, err := rows.ReadRows(buf[:]); n != 1 || (err != nil && err != io.EOF) || len(buf[0]) != len(columns) {
 			return nil, nil, fmt.Errorf("cannot verify sorting column bounds")
