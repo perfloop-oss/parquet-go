@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"reflect"
 	"slices"
 
 	"github.com/parquet-go/parquet-go/encoding"
@@ -80,6 +81,15 @@ func MergeRowGroups(rowGroups []RowGroup, options ...RowGroupOption) (RowGroup, 
 		return newMultiRowGroup(schema, nil, mergedRowGroups), nil
 	}
 
+	for i, rg := range mergedRowGroups {
+		// Embedding a file or buffer promotes its marker even when Rows
+		// applies a conversion. Hide the inherited marker from the planner
+		// and from the writer if this input becomes a standalone segment.
+		if chunkTransparentRowGroup(rg) && !directMergeInput(rg) {
+			mergedRowGroups[i] = struct{ RowGroup }{rg}
+		}
+	}
+
 	mergedCompare := compareRowsFuncOf(schema, mergedSortingColumns)
 	dropDuplicatedRows := config.Sorting.DropDuplicatedRows
 
@@ -121,9 +131,11 @@ func MergeRowGroups(rowGroups []RowGroup, options ...RowGroupOption) (RowGroup, 
 	if len(rowGroupSegments) == 1 {
 		rg := rowGroupSegments[0]
 		if dropDuplicatedRows {
-			if _, isMerged := rg.(*mergedRowGroup); !isMerged {
+			// A singleton can forward an earlier merge with different options.
+			if m, ok := rg.(*mergedRowGroup); !ok || !m.dropDuplicatedRows || !EqualSortingColumns(m.SortingColumns(), mergedSortingColumns) {
 				return &dedupRowGroup{
 					RowGroup: rg,
+					sorting:  mergedSortingColumns,
 					compare:  mergedCompare,
 				}, nil
 			}
@@ -138,6 +150,25 @@ func MergeRowGroups(rowGroups []RowGroup, options ...RowGroupOption) (RowGroup, 
 		compare:            mergedCompare,
 		dropDuplicatedRows: dropDuplicatedRows,
 	}, nil
+}
+
+// GenericBuffer[T] cannot be matched by a single type switch case. It
+// declares the marker directly, whereas a wrapper must embed a field.
+func directMergeInput(rg RowGroup) bool {
+	switch rg.(type) {
+	case *FileRowGroup, *Buffer, *rowRangeRowGroup:
+		return true
+	}
+	t := reflect.TypeOf(rg)
+	if t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
+		return false
+	}
+	for field := range t.Elem().Fields() {
+		if field.Anonymous {
+			return false
+		}
+	}
+	return true
 }
 
 // rowGroupRange associates a row group with the bounds of its sorting columns
@@ -214,6 +245,32 @@ func overlappingRowGroups(rowGroups []RowGroup, schema *Schema, sorting []Sortin
 }
 
 func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []SortingColumn) (minRow, maxRow Row, err error) {
+	var conv *conversion
+	var opaque bool
+	switch g := rg.(type) {
+	case *convertedRowGroup:
+		conv, _ = g.conv.(*conversion)
+		if conv == nil {
+			return nil, nil, fmt.Errorf("unknown conversion of sorting columns")
+		}
+	case *sortedSegmentRowGroup:
+		// Interleaved segments expose chunks in input order, not key order.
+		_, firstMerged := g.segments[0].(*mergedRowGroup)
+		_, lastMerged := g.segments[len(g.segments)-1].(*mergedRowGroup)
+		if firstMerged || lastMerged {
+			return nil, nil, fmt.Errorf("interleaved segment at row group boundary")
+		}
+	case *rowGroup:
+	default:
+		opaque = !chunkTransparentRowGroup(rg)
+		// A wrapper can forward source indexes even when Rows converts
+		// the keys. Only verify a single key-only row: seeking to the
+		// last row could scan the entire input, including its payload.
+		if opaque && (rg.NumRows() != 1 || len(schema.Columns()) != len(sorting)) {
+			return nil, nil, fmt.Errorf("unknown sorting column bounds")
+		}
+	}
+
 	// Extract min/max values from column indices
 	columnChunks := rg.ColumnChunks()
 	columns := schema.Columns()
@@ -240,6 +297,11 @@ func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []Sorting
 			return nil, nil, fmt.Errorf("sorting column %v not found in schema", sortingColumnPath)
 		}
 
+		// Indexes describe source values, even for conversions preserving
+		// the physical type (e.g. timestamp units).
+		if conv != nil && !conv.columns[sortingColumnIndex].direct {
+			return nil, nil, fmt.Errorf("converted sorting column %s", sortingColumnPath)
+		}
 		columnChunk := columnChunks[sortingColumnIndex]
 		columnIndex, err := columnChunk.ColumnIndex()
 		if err != nil || columnIndex == nil || columnIndex.NumPages() == 0 {
@@ -247,11 +309,17 @@ func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []Sorting
 			return nil, nil, fmt.Errorf("column index not available for sorting column %s", sortingColumnPath)
 		}
 
+		if _, ok := columnIndex.(*formatColumnIndex); opaque && !ok {
+			return nil, nil, fmt.Errorf("unknown sorting column bounds")
+		}
 		if columnIndexUsesInt96TimestampOrder(columnIndex) {
 			return nil, nil, fmt.Errorf("timestamp-ordered INT96 page bounds for sorting column %s", sortingColumnPath)
 		}
 
 		leaf, _ := schema.Lookup(sortingColumnPath...)
+		if opaque && !EqualTypes(columnChunk.Type(), leaf.Node.Type()) {
+			return nil, nil, fmt.Errorf("incompatible sorting column bounds")
+		}
 		if leaf.MaxDefinitionLevel > 0 {
 			// Non-null page bounds cannot enclose nulls; absent counts are unknown.
 			knownNullCounts := false
@@ -337,6 +405,19 @@ func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []Sorting
 		maxValues[sortingColumnIndex] = lastValue.Level(0, 1, sortingColumnIndex)
 	}
 
+	if opaque {
+		rows := rg.Rows()
+		defer rows.Close()
+		var buf [1]Row
+		if n, err := rows.ReadRows(buf[:]); n != 1 || (err != nil && err != io.EOF) || len(buf[0]) != len(columns) {
+			return nil, nil, fmt.Errorf("cannot verify sorting column bounds")
+		}
+		for i, v := range buf[0] {
+			if !Equal(v, minValues[i]) || !Equal(v, maxValues[i]) {
+				return nil, nil, fmt.Errorf("sorting column bounds differ from row")
+			}
+		}
+	}
 	minRow = Row(minValues)
 	maxRow = Row(maxValues)
 	return
@@ -372,7 +453,7 @@ func (m *mergedRowGroup) Rows() Rows {
 	}
 	var merge RowReader = mergeRowReaders(rows, m.compare)
 	if m.dropDuplicatedRows {
-		merge = DedupeRowReader(merge, m.compare)
+		merge = dedupeMergedRows(merge, m.compare, m.schema, m.sorting)
 	}
 	return &mergedRowGroupRows{
 		merge:  merge,
@@ -414,7 +495,7 @@ func (s *sortedSegmentRowGroup) Rows() Rows {
 		schema:  s.schema,
 	}
 	if s.dropDuplicatedRows {
-		reader = DedupeRowReader(reader, s.compare)
+		reader = dedupeMergedRows(reader, s.compare, s.schema, s.sorting)
 	}
 	return &concatenatingRowsWrapper{
 		reader:  reader,
@@ -423,15 +504,73 @@ func (s *sortedSegmentRowGroup) Rows() Rows {
 	}
 }
 
+func dedupeMergedRows(rows RowReader, compare func(Row, Row) int, schema *Schema, sorting []SortingColumn) RowReader {
+	// Only these kinds can borrow bytes from the previous read. Scalar
+	// keys need no additional capture, even with large binary payloads.
+	var keys []bool
+	for _, column := range sorting {
+		leaf, ok := schema.Lookup(column.Path()...)
+		if !ok {
+			continue
+		}
+		switch leaf.Node.Type().Kind() {
+		case ByteArray, FixedLenByteArray:
+			if keys == nil {
+				keys = make([]bool, len(schema.Columns()))
+			}
+			keys[leaf.ColumnIndex] = true
+		}
+	}
+	return &mergeDedupReader{
+		dedupeRowReader: dedupeRowReader{reader: rows, compare: compare},
+		keys:            keys,
+	}
+}
+
+type mergeDedupReader struct {
+	dedupeRowReader
+	keys  []bool
+	alloc rowAllocator
+}
+
+func (d *mergeDedupReader) ReadRows(rows []Row) (int, error) {
+	if len(rows) == 0 {
+		return d.reader.ReadRows(rows)
+	}
+	previous := d.lastRow
+	n, err := d.dedupeRowReader.ReadRows(rows)
+	if n == 0 || d.keys == nil {
+		return n, err
+	}
+
+	// The next read can overwrite the bytes of the last comparison key.
+	// Keep the layout for repeated columns, but not the payload bytes.
+	if len(d.lastRow) < len(previous) {
+		clear(previous[len(d.lastRow):])
+	}
+	for i, v := range d.lastRow {
+		if v.Kind() != ByteArray && v.Kind() != FixedLenByteArray {
+			continue
+		}
+		if col := v.Column(); col >= 0 && col < len(d.keys) && !d.keys[col] {
+			d.lastRow[i] = Value{columnIndex: v.columnIndex}
+		}
+	}
+	d.alloc.reset()
+	d.alloc.capture(d.lastRow)
+	return n, err
+}
+
 // dedupRowGroup wraps a single RowGroup and applies deduplication to its Rows().
 type dedupRowGroup struct {
 	RowGroup
+	sorting []SortingColumn
 	compare func(Row, Row) int
 }
 
 func (d *dedupRowGroup) Rows() Rows {
 	rows := d.RowGroup.Rows()
-	reader := DedupeRowReader(rows, d.compare)
+	reader := dedupeMergedRows(rows, d.compare, d.Schema(), d.sorting)
 	return &concatenatingRowsWrapper{
 		reader:  reader,
 		readers: []Rows{rows},
@@ -473,12 +612,16 @@ type concatenatingRowsWrapper struct {
 }
 
 func (c *concatenatingRowsWrapper) ReadRows(rows []Row) (int, error) {
+	if c.rowIndex < 0 {
+		return 0, io.EOF
+	}
 	n, err := c.reader.ReadRows(rows)
 	c.rowIndex += int64(n)
 	return n, err
 }
 
 func (c *concatenatingRowsWrapper) Close() (lastErr error) {
+	c.rowIndex = -1
 	for _, r := range c.readers {
 		if err := r.Close(); err != nil {
 			lastErr = err
@@ -488,6 +631,9 @@ func (c *concatenatingRowsWrapper) Close() (lastErr error) {
 }
 
 func (c *concatenatingRowsWrapper) SeekToRow(rowIndex int64) error {
+	if c.rowIndex < 0 {
+		return io.ErrClosedPipe
+	}
 	if rowIndex < c.rowIndex {
 		return fmt.Errorf("SeekToRow: concatenating row reader cannot seek backward from row %d to %d", c.rowIndex, rowIndex)
 	}
@@ -565,7 +711,7 @@ func (r *mergedRowGroupRows) ReadRows(rows []Row) (int, error) {
 
 func (r *mergedRowGroupRows) SeekToRow(rowIndex int64) error {
 	if r.rowIndex < 0 {
-		return fmt.Errorf("SeekToRow: cannot seek to %d on closed merged row group rows", rowIndex)
+		return io.ErrClosedPipe
 	}
 	if rowIndex >= r.rowIndex {
 		r.seekToRow = rowIndex
@@ -638,10 +784,10 @@ func (m *mergedRowReader2) initialize() error {
 
 func (m *mergedRowReader2) ReadRows(rows []Row) (n int, err error) {
 	if !m.initialized {
-		m.initialized = true
 		if err := m.initialize(); err != nil {
 			return 0, err
 		}
+		m.initialized = true
 	}
 
 	r0 := m.readers[0]
@@ -834,11 +980,10 @@ func (m *mergedRowReader) initialize() error {
 
 func (m *mergedRowReader) ReadRows(rows []Row) (n int, err error) {
 	if !m.initialized {
-		m.initialized = true
-
 		if err := m.initialize(); err != nil {
 			return 0, err
 		}
+		m.initialized = true
 	}
 
 	for n < len(rows) && m.count != 0 {
@@ -1012,11 +1157,12 @@ const (
 )
 
 type bufferedRowReader struct {
-	rows RowReader
-	off  int32
-	end  int32
-	full bool // the last read filled the buffer completely
-	buf  []Row
+	rows    RowReader
+	off     int32
+	end     int32
+	full    bool // the last read filled the buffer completely
+	buf     []Row
+	pending error
 }
 
 func (r *bufferedRowReader) empty() bool {
@@ -1049,10 +1195,33 @@ func (r *bufferedRowReader) advance(n int32) bool {
 	return hasNext
 }
 
+// A short read can return no rows. A merge needs a real head from
+// every live input, but must not spin forever on a stalled reader.
+func readMergeBatch(reader RowReader, rows []Row) (int, error) {
+	for range 100 {
+		n, err := reader.ReadRows(rows)
+		if n != 0 || err != nil || len(rows) == 0 {
+			return n, err
+		}
+	}
+	return 0, io.ErrNoProgress
+}
+
 func (r *bufferedRowReader) read() error {
+	// Initialization may retry after another input failed. Preserve
+	// already buffered heads and exhausted inputs across that retry.
+	if !r.empty() {
+		return nil
+	}
+	if err := r.pending; err != nil {
+		if err != io.EOF {
+			r.pending = nil
+		}
+		return err
+	}
 	if r.buf == nil {
 		r.buf = make([]Row, minRowBufferSize)
-	} else if r.full && r.off == 0 && r.end == 0 && len(r.buf) < maxRowBufferSize {
+	} else if r.full && len(r.buf) < maxRowBufferSize {
 		// The reader keeps filling the buffer completely: grow it to amortize
 		// refills and extend the bulk run emission paths. The previous rows
 		// are carried over so their backing arrays keep being reused.
@@ -1060,12 +1229,17 @@ func (r *bufferedRowReader) read() error {
 		copy(buf, r.buf)
 		r.buf = buf
 	}
-	n, err := r.rows.ReadRows(r.buf[r.end:])
-	if err != nil && n == 0 {
+	n, err := readMergeBatch(r.rows, r.buf)
+	r.full = n == len(r.buf)
+	if n == 0 {
+		if err == io.EOF {
+			r.pending = err
+		}
 		return err
 	}
-	r.end += int32(n)
-	r.full = r.end == int32(len(r.buf))
+	// Deliver an error returned with rows only after the valid prefix.
+	r.pending = err
+	r.end = int32(n)
 	return nil
 }
 

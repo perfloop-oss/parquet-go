@@ -97,6 +97,7 @@ type conversionColumn struct {
 	sourceIndex   int
 	convertValues conversionFunc
 	targetKind    Kind // Target column kind for creating proper null values
+	direct        bool // Source values and levels are unchanged; only the column index may differ.
 	isOptional    bool // Whether the target column is optional (for null handling)
 	// Index in conversion.variants of the variant conversion producing this
 	// column, or -1; variantOutput selects its metadata (0) or value (1)
@@ -573,6 +574,7 @@ func Convert(to, from Node) (conv Conversion, err error) {
 
 		targetColumn := targetMapping.lookup(path)
 		sourceColumn := sourceMapping.lookup(path)
+		direct := sourceColumn.node != nil
 		targetRoot := to
 		sourceRoot := from
 		if sourceColumn.node == nil {
@@ -709,6 +711,7 @@ func Convert(to, from Node) (conv Conversion, err error) {
 		columns[i] = conversionColumn{
 			sourceIndex:   sourceIndex,
 			convertValues: multiConversionFunc(conversions),
+			direct:        direct && !isMissingColumn && len(conversions) == 0,
 			targetKind:    targetType.Kind(), // Store target kind for null value creation
 			isOptional:    isOptional,
 			variantIndex:  -1,

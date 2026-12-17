@@ -104,9 +104,34 @@ func newRefineTargets(segment []rowGroupRange, schema *Schema, sorting []Sorting
 			maxRow:   rr.maxRow,
 			numRows:  rr.rowGroup.NumRows(),
 		}
+		if !canSliceRowGroup(rr.rowGroup) {
+			continue
+		}
 		targets[i].cutAbove, targets[i].cutBelow = newCutLookups(rr.rowGroup, sortingColumnIndex, descending)
 	}
 	return targets
+}
+
+// Range views read chunks directly, bypassing any conversions or changes
+// in row order applied by Rows. A projection alone needs no row processing.
+func canSliceRowGroup(rg RowGroup) bool {
+	switch g := rg.(type) {
+	case *rowGroup:
+		return true
+	case *convertedRowGroup:
+		conv, ok := g.conv.(*conversion)
+		if !ok {
+			return false
+		}
+		for _, col := range conv.columns {
+			if !col.direct {
+				return false
+			}
+		}
+		return true
+	default:
+		return chunkTransparentRowGroup(rg)
+	}
 }
 
 // newCutLookups builds the page-granular row cut lookups for the sorting leaf
