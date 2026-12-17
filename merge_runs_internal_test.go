@@ -382,3 +382,48 @@ func BenchmarkMergedRowReader2Runs(b *testing.B) {
 		b.Run(fmt.Sprintf("%s/base", mode), func(b *testing.B) { benchmarkMergedRowReader2(b, mode, false) })
 	}
 }
+
+func TestMergeRowReadersRetry(t *testing.T) {
+	for _, count := range []int{2, 3} {
+		inputs := make([]RowReader, count)
+		for i := range count - 1 {
+			inputs[i] = &sliceRowReader{rows: []Row{{Int64Value(int64(i))}}}
+		}
+		// Stall during initialization, then return one row with a temporary
+		// error. Neither retry should discard an input or repeat a key.
+		calls := 0
+		ready := false
+		last := &sliceRowReader{rows: []Row{{Int64Value(int64(count - 1))}, {Int64Value(int64(count))}}}
+		inputs[count-1] = RowReaderFunc(func(rows []Row) (int, error) {
+			if !ready {
+				calls++
+				if calls > 1000 {
+					t.Fatal("unbounded retries")
+				}
+				return 0, nil
+			}
+			if last.off == 0 {
+				n, _ := last.ReadRows(rows[:1])
+				return n, io.ErrUnexpectedEOF
+			}
+			return last.ReadRows(rows)
+		})
+		m := MergeRowReaders(inputs, func(a, b Row) int { return int(a[0].Int64() - b[0].Int64()) })
+		var buf [1]Row
+		if n, err := m.ReadRows(buf[:]); n != 0 || err != io.ErrNoProgress {
+			t.Fatalf("stalled read = (%d, %v), want (0, io.ErrNoProgress)", n, err)
+		}
+		ready = true
+		for i := range count {
+			if n, err := m.ReadRows(buf[:]); n != 1 || err != nil || buf[0][0].Int64() != int64(i) {
+				t.Fatalf("read %v (%d, %v), want %d", buf, n, err, i)
+			}
+		}
+		if n, err := m.ReadRows(buf[:]); n != 0 || err != io.ErrUnexpectedEOF {
+			t.Fatalf("after prefix = (%d, %v), want (0, io.ErrUnexpectedEOF)", n, err)
+		}
+		if got := drainMerged(t, m); len(got) != 1 || got[0][0].Int64() != int64(count) {
+			t.Errorf("after retry got %v, want [%d]", got, count)
+		}
+	}
+}

@@ -2,9 +2,11 @@ package parquet
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -696,4 +698,307 @@ func BenchmarkMergeRefinement(b *testing.B) {
 			b.Run(fmt.Sprintf("%s/%s/baseline", mode, op), func(b *testing.B) { benchmarkMergeRefinement(b, mode, false, write) })
 		}
 	}
+}
+
+// Embedding FileRowGroup promotes its chunk transparency marker, but
+// these rows come from the converted view.
+type convertedFileGroup struct {
+	*FileRowGroup
+	converted RowGroup
+}
+
+func (g convertedFileGroup) Schema() *Schema             { return g.converted.Schema() }
+func (g convertedFileGroup) ColumnChunks() []ColumnChunk { return g.converted.ColumnChunks() }
+func (g convertedFileGroup) Rows() Rows                  { return g.converted.Rows() }
+
+// Present the same page bounds via NewColumnIndex rather than a file index.
+type indexedGroup struct{ RowGroup }
+type indexedChunk struct{ ColumnChunk }
+
+func (g indexedGroup) ColumnChunks() []ColumnChunk {
+	chunks := slices.Clone(g.RowGroup.ColumnChunks())
+	for i := range chunks {
+		chunks[i] = indexedChunk{chunks[i]}
+	}
+	return chunks
+}
+
+func (c indexedChunk) ColumnIndex() (ColumnIndex, error) {
+	idx, err := c.ColumnChunk.ColumnIndex()
+	if err != nil {
+		return nil, err
+	}
+	return NewColumnIndex(c.Type().Kind(), idx.(*FileColumnIndex).index), nil
+}
+
+type roundTripConversion struct {
+	Conversion
+	first Conversion
+}
+
+func (c roundTripConversion) Convert(rows []Row) (int, error) {
+	n, err := c.first.Convert(rows)
+	if err != nil {
+		return n, err
+	}
+	return c.Conversion.Convert(rows[:n])
+}
+
+type pausingGroup struct{ RowGroup }
+
+type pausingRows struct {
+	Rows
+	calls int
+}
+
+func (g pausingGroup) Rows() Rows { return &pausingRows{Rows: g.RowGroup.Rows()} }
+
+func (r *pausingRows) ReadRows(rows []Row) (int, error) {
+	r.calls++
+	if r.calls == 2 {
+		return 0, nil
+	}
+	return r.Rows.ReadRows(rows[:min(len(rows), 1)])
+}
+
+func TestMergeRefinementConversion(t *testing.T) {
+	schema := func(key, payload TimeUnit) *Schema {
+		return NewSchema("row", Group{"k": Timestamp(key), "v": Timestamp(payload)})
+	}
+	target := schema(Microsecond, Microsecond)
+	file := func(s *Schema, start int64, n int, value int64, secondary ...SortingColumn) RowGroup {
+		t.Helper()
+		rows := make([]Row, n)
+		payload, _ := s.Lookup("v")
+		for i := range rows {
+			rows[i] = Row{Int64Value(start+int64(i)).Level(0, 0, 0), Int64Value(value).Level(0, payload.MaxDefinitionLevel, 1)}
+		}
+		var buf bytes.Buffer
+		columns := append([]SortingColumn{Ascending("k")}, secondary...)
+		w := NewWriter(&buf, s, PageBufferSize(512), SortingWriterConfig(SortingColumns(columns...)))
+		if _, err := w.WriteRows(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f, err := OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.RowGroups()[0]
+	}
+	merge := func(groups ...RowGroup) RowGroup {
+		t.Helper()
+		m, err := MergeRowGroups(groups, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	a := file(schema(Microsecond, Millisecond), 9000, 4000, 7)
+	b := file(target, 10900, 200, 7000)
+	c := file(schema(Millisecond, Microsecond), 10, 3, 7000)
+	var keys []int64
+	for i := int64(9000); i < 13000; i++ {
+		keys = append(keys, i)
+		if i >= 10900 && i < 11100 {
+			keys = append(keys, i)
+		}
+	}
+	checkKeys := func(name string, group RowGroup, want []int64) {
+		checkRows := func(t *testing.T, rows []Row) {
+			t.Helper()
+			if len(rows) != len(want) {
+				t.Fatalf("got %d rows, want %d", len(rows), len(want))
+			}
+			for i, row := range rows {
+				if row[0].Int64() != want[i] || row[1].Int64() != 7000 {
+					t.Fatalf("row %d: got %v, want key %d and payload 7000", i, row, want[i])
+				}
+			}
+		}
+		t.Run(name+"/Rows", func(t *testing.T) { checkRows(t, readRowGroupRows(t, group)) })
+		t.Run(name+"/WriteRowGroup", func(t *testing.T) {
+			var buf bytes.Buffer
+			w := NewWriter(&buf, group.Schema())
+			if n, err := w.WriteRowGroup(group); err != nil {
+				t.Fatal(err)
+			} else if n != int64(len(want)) {
+				t.Fatalf("wrote %d rows, want %d", n, len(want))
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			checkRows(t, readAllRows(t, buf.Bytes()))
+		})
+	}
+	check := func(name string, group RowGroup, extra ...int64) {
+		want := append(slices.Clone(keys), extra...)
+		slices.Sort(want)
+		checkKeys(name, group, want)
+	}
+	// A temporary empty read must not replay the last buffered key.
+	checkKeys("pause", merge(c, pausingGroup{file(target, 13000, 3, 7000)}), []int64{10000, 11000, 12000, 13000, 13001, 13002})
+	first := merge(a, b)
+	check("payload", first)
+	check("indexedPayload", merge(indexedGroup{merge(a)}, b))
+	// In a heap merge the last input ends at 11099, but the output ends at 12999.
+	next := file(target, 12500, 1, 7000)
+	check("sameSchema", merge(first, next), 12500)
+	check("wrapped", merge(struct{ RowGroup }{first}, next), 12500)
+	check("boundary", merge(merge(file(target, 8000, 1, 7000), a, b), next), 8000, 12500)
+	check("middle", merge(merge(file(target, 8000, 1, 7000), a, b, file(target, 14000, 1, 7000)), next), 8000, 12500, 14000)
+	check("keyNeighbor", merge(a, b, c), 10000, 11000, 12000)
+	conv, err := Convert(target, c.Schema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	converted := ConvertRowGroup(c, conv)
+	check("custom", merge(a, b, ConvertRowGroup(c, struct{ Conversion }{conv})), 10000, 11000, 12000)
+	// The forwarded index and final schema both use microseconds, but
+	// rounding through milliseconds changes 8999 to 8000.
+	source := NewSchema("row", Group{"k": Timestamp(Microsecond), "v": Optional(Timestamp(Microsecond))})
+	raw := file(source, 8999, 1, 7000, Ascending("v"))
+	firstStep, err := Convert(c.Schema(), raw.Schema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rounded := ConvertRowGroup(raw, roundTripConversion{conv, firstStep})
+	check("forwarded", merge(a, b, struct{ RowGroup }{rounded}, file(target, 8500, 1, 7000)), 8000, 8500)
+	checkKeys("indexed", merge(indexedGroup{rounded}, file(target, 8500, 1, 7000, Ascending("v"))), []int64{8000, 8500})
+	negative := ConvertRowGroup(file(source, -9000, 2, 7000), roundTripConversion{conv, firstStep})
+	check("indexedLast", merge(a, b, indexedGroup{negative}, file(target, -8500, 1, 7000)), -9000, -8000, -8500)
+	check("embedded", merge(convertedFileGroup{c.(*FileRowGroup), converted}, b, a), 10000, 11000, 12000)
+	far := file(a.Schema(), 13000, 1, 7)
+	check("embeddedPayload", merge(a, b, &convertedFileGroup{far.(*FileRowGroup), merge(far)}), 13000)
+
+	// A previous merge of converted keys may not have deduplicated them.
+	dedup := func(name string, group RowGroup, want []int64) RowGroup {
+		t.Helper()
+		m, err := MergeRowGroups([]RowGroup{group}, target, SortingRowGroupConfig(SortingColumns(Ascending("k")), DropDuplicatedRows(true)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkKeys(name, m, want)
+		return m
+	}
+	dedup("sameSchemaDedup", merge(c, c, next), []int64{10000, 11000, 12000, 12500})
+	// Deduplication on (k, v) still leaves duplicates on k alone.
+	x := file(c.Schema(), 10, 3, 7000, Ascending("v"))
+	y := file(c.Schema(), 10, 3, 7001, Ascending("v"))
+	pairs, err := MergeRowGroups([]RowGroup{x, y}, target, SortingRowGroupConfig(DropDuplicatedRows(true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	single := dedup("prefixDedup", pairs, []int64{10000, 11000, 12000})
+	t.Run("emptyRead", func(t *testing.T) {
+		for _, group := range []RowGroup{single, merge(c, b)} {
+			rows := group.Rows()
+			if n, err := rows.ReadRows(nil); n != 0 || err != nil {
+				t.Errorf("ReadRows(nil) = (%d, %v), want (0, nil)", n, err)
+			}
+			var buf [1]Row
+			if n, err := rows.ReadRows(buf[:]); n != 1 || err != nil || buf[0][0].Int64() != 10000 {
+				t.Errorf("first read after empty read: %v, %v", buf, err)
+			}
+			if err := rows.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for _, pos := range []int64{1, 2} {
+				if err := rows.SeekToRow(pos); err != io.ErrClosedPipe {
+					t.Errorf("SeekToRow(%d) after close = %v, want io.ErrClosedPipe", pos, err)
+				}
+			}
+			if n, err := rows.ReadRows(nil); n != 0 || err != io.EOF {
+				t.Fatalf("ReadRows(nil) after close = (%d, %v), want (0, EOF)", n, err)
+			}
+		}
+	})
+
+	t.Run("overflow", func(t *testing.T) {
+		const last = math.MaxInt64 / 1000
+		bad := file(c.Schema(), last, 2, 7000)
+		for _, group := range []RowGroup{merge(bad, next), merge(next, a, bad)} {
+			rows := group.Rows()
+			defer rows.Close()
+			want := group.NumRows() - 1
+			buf := make([]Row, 33)
+			var count int64
+			for {
+				n, err := rows.ReadRows(buf)
+				count += int64(n)
+				if err != nil || n == 0 {
+					if count != want || !errors.Is(err, ErrInvalidConversion) {
+						t.Errorf("read %d rows: %v, want %d and a conversion error", count, err, want)
+					}
+					break
+				}
+			}
+			w := NewWriter(io.Discard, target)
+			if n, err := w.WriteRowGroup(group); n != want || !errors.Is(err, ErrInvalidConversion) {
+				t.Errorf("wrote %d rows: %v, want %d and a conversion error", n, err, want)
+			}
+			w.Close()
+		}
+	})
+}
+
+type reusingKeyGroup struct{ RowGroup }
+
+type reusingKeyRows struct {
+	Rows
+	key [1]byte
+}
+
+func (g reusingKeyGroup) Rows() Rows { return &reusingKeyRows{Rows: g.RowGroup.Rows()} }
+
+func (r *reusingKeyRows) ReadRows(rows []Row) (int, error) {
+	n, err := r.Rows.ReadRows(rows[:min(1, len(rows))])
+	if n > 0 {
+		r.key[0] = rows[0][0].ByteArray()[0]
+		rows[0][0] = ByteArrayValue(r.key[:]).Level(0, 0, 0)
+	}
+	return n, err
+}
+
+func TestMergeDedupBorrowedKeys(t *testing.T) {
+	type record struct{ K string }
+	group := func(keys string) RowGroup {
+		b := NewGenericBuffer[record](SortingRowGroupConfig(SortingColumns(Ascending("K"))))
+		for _, key := range keys {
+			if _, err := b.Write([]record{{string(key)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return reusingKeyGroup{b}
+	}
+	m, err := MergeRowGroups([]RowGroup{group("abbd"), group("c")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := MergeRowGroups([]RowGroup{m}, SortingRowGroupConfig(DropDuplicatedRows(true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(rows []Row) {
+		t.Helper()
+		var keys strings.Builder
+		for _, row := range rows {
+			keys.Write(row[0].ByteArray())
+		}
+		if got := keys.String(); got != "abcd" {
+			t.Errorf("got %q, want abcd", got)
+		}
+	}
+	check(readRowGroupRows(t, d))
+	var buf bytes.Buffer
+	w := NewWriter(&buf, d.Schema())
+	if _, err := w.WriteRowGroup(d); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(readAllRows(t, buf.Bytes()))
 }

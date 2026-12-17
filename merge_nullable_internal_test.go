@@ -148,6 +148,31 @@ func TestMergeRowGroupsNullableSecondaryAndNestedKeys(t *testing.T) {
 	checkNullableMerge(t, []RowGroup{fa.RowGroups()[0], fb.RowGroups()[0]}, columns, want)
 }
 
+func TestMergeRowGroupsConvertedNullBounds(t *testing.T) {
+	// The index starts at 10, but converting the leading null to a
+	// required key makes the first value zero.
+	type optional struct{ Key *int64 }
+	type required struct{ Key int64 }
+	columns := []SortingColumn{NullsFirst(Ascending("Key"))}
+	ten := int64(10)
+	a := nullableMergeFile(t, []optional{{nil}, {&ten}}, columns, 2, false).RowGroups()[0]
+	b := nullableMergeFile(t, []required{{5}}, columns, 2, false).RowGroups()[0]
+	conv, err := Convert(b.Schema(), a.Schema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []RowGroup{a, struct{ RowGroup }{ConvertRowGroup(a, conv)}} {
+		merged, err := MergeRowGroups([]RowGroup{input, b}, b.Schema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := readRowGroupRows(t, merged)
+		if len(rows) != 3 || rows[0][0].Int64() != 0 || rows[1][0].Int64() != 5 || rows[2][0].Int64() != 10 {
+			t.Errorf("%T: got %v, want keys 0, 5, 10", input, rows)
+		}
+	}
+}
+
 func TestMergeRowGroupsNoNullBounds(t *testing.T) {
 	t.Run("optional", func(t *testing.T) {
 		type record struct{ Key *int64 }
