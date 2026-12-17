@@ -849,6 +849,13 @@ func TestMergeRefinementConversion(t *testing.T) {
 	check("wrapped", merge(struct{ RowGroup }{first}, next), 12500)
 	check("boundary", merge(merge(file(target, 8000, 1, 7000), a, b), next), 8000, 12500)
 	check("middle", merge(merge(file(target, 8000, 1, 7000), a, b, file(target, 14000, 1, 7000)), next), 8000, 12500, 14000)
+	t.Run("emptyNeighbor", func(t *testing.T) {
+		empty := NewRowBuffer[any](target, SortingRowGroupConfig(SortingColumns(Ascending("k"))))
+		group := merge(empty, c)
+		if _, ok := group.ColumnChunks()[0].(*FileColumnChunk); !ok {
+			t.Fatalf("empty input replaced file chunk with %T", group.ColumnChunks()[0])
+		}
+	})
 	check("keyNeighbor", merge(a, b, c), 10000, 11000, 12000)
 	conv, err := Convert(target, c.Schema())
 	if err != nil {
@@ -1001,4 +1008,43 @@ func TestMergeDedupBorrowedKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(readAllRows(t, buf.Bytes()))
+}
+
+type probeGroup struct {
+	indexedGroup
+	readErr, errorOnClose error
+	closes                int
+}
+
+func (g *probeGroup) Rows() Rows { return &probeRows{g.indexedGroup.Rows(), g} }
+
+type probeRows struct {
+	Rows
+	group *probeGroup
+}
+
+func (r *probeRows) ReadRows(rows []Row) (int, error) {
+	if r.group.readErr != nil {
+		return 0, r.group.readErr
+	}
+	return r.Rows.ReadRows(rows)
+}
+func (r *probeRows) Close() error {
+	r.group.closes++
+	if err := r.Rows.Close(); err != nil {
+		return err
+	}
+	return r.group.errorOnClose
+}
+
+func TestMergePlannerClose(t *testing.T) {
+	type record struct{ K int64 }
+	columns := []SortingColumn{Ascending("K")}
+	file := nullableMergeFile(t, []record{{1}}, columns, 1, false).RowGroups()[0]
+	for _, readErr := range []error{nil, io.ErrUnexpectedEOF} {
+		g := &probeGroup{indexedGroup: indexedGroup{file}, readErr: readErr, errorOnClose: io.ErrClosedPipe}
+		if m, err := MergeRowGroups([]RowGroup{g, file}); m != nil || !errors.Is(err, io.ErrClosedPipe) || g.closes != 1 {
+			t.Errorf("read error %v: got group %T, error %v, closes %d; want close error and one close", readErr, m, err, g.closes)
+		}
+	}
 }
